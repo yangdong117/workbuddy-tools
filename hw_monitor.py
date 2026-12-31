@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Desktop top-right real-time CPU / RAM / GPU monitor (Win32, zero third-party deps)."""
+"""Desktop top-right real-time CPU / RAM / GPU monitor (Win32, zero third-party deps).
+
+Layout: a single transparent horizontal strip; the window background uses a
+colour-key so only text / bars are visible on top of the desktop.
+"""
 import ctypes
 import subprocess
 import sys
@@ -14,8 +18,14 @@ try:
 except Exception:
     pass
 
-W, H = 258, 196
-MARGIN = 14
+# colour key for transparent background (magenta, never used by text colours)
+KEY = 0xFE00FE
+MARGIN = 10
+PAD_X = 18
+CLOSE_W = 32
+H = 58
+
+W = 900  # replaced in main() by a measured width
 
 WM_PAINT = 0x000F
 WM_CLOSE = 0x0010
@@ -31,15 +41,12 @@ WS_VISIBLE = 0x10000000
 WS_EX_TOPMOST = 0x00000008
 WS_EX_LAYERED = 0x00080000
 WS_EX_TOOLWINDOW = 0x00000080
+LWA_COLORKEY = 0x00000001
 LWA_ALPHA = 0x00000002
 HWND_TOPMOST = wintypes.HWND(-1)
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_SHOWWINDOW = 0x0040
-
-
-class FILETIME(ctypes.Structure):
-    _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
 
 
 class PAINTSTRUCT(ctypes.Structure):
@@ -148,12 +155,7 @@ GPU_FIELDS = (
 
 
 def gpu_usage():
-    """Query GPU telemetry once via nvidia-smi (single subprocess call).
-
-    Returns a dict with keys util/mem_used/mem_total/temp/power/power_limit/
-    clock/fan/name, or None when nvidia-smi is unavailable. Missing metrics
-    are None.
-    """
+    """Query GPU telemetry once via nvidia-smi (single subprocess call)."""
     try:
         raw = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=" + GPU_FIELDS, "--format=csv,noheader,nounits"],
@@ -201,6 +203,8 @@ user32.BeginPaint.restype = wintypes.HDC
 user32.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
 gdi32.TextOutW.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.LPCWSTR, ctypes.c_int]
 gdi32.TextOutW.restype = wintypes.BOOL
+gdi32.GetTextExtentPoint32W.argtypes = [wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.SIZE)]
+gdi32.GetTextExtentPoint32W.restype = wintypes.BOOL
 user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
 user32.RegisterClassW.restype = wintypes.ATOM
 user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
@@ -220,6 +224,9 @@ user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, winty
 user32.DestroyWindow.argtypes = [wintypes.HWND]
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.UpdateWindow.argtypes = [wintypes.HWND]
+user32.GetDC.argtypes = [wintypes.HWND]
+user32.GetDC.restype = wintypes.HDC
+user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
 user32.CreateWindowExW.argtypes = [
     wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
     ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -240,7 +247,6 @@ gdi32.SelectObject.restype = wintypes.HGDIOBJ
 gdi32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
 gdi32.SetTextColor.argtypes = [wintypes.HDC, wintypes.COLORREF]
 user32.FillRect.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.HBRUSH]
-gdi32.Rectangle.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
 
 
 def rect(x, y, w, h):
@@ -255,30 +261,110 @@ def fill(hdc, x, y, w, h, color):
     gdi32.DeleteObject(brush)
 
 
+def text_w(hdc, text, font):
+    gdi32.SelectObject(hdc, font)
+    size = wintypes.SIZE()
+    gdi32.GetTextExtentPoint32W(hdc, text, len(text), ctypes.byref(size))
+    return size.cx
+
+
 def draw_text(hdc, x, y, text, color, font):
     gdi32.SelectObject(hdc, font)
     gdi32.SetTextColor(hdc, color)
     gdi32.TextOutW(hdc, x, y, text, len(text))
 
 
-def draw_bar(hdc, x, y, w, h, pct):
-    fill(hdc, x, y, w, h, 0x353535)
-    fw = int(w * max(0.0, min(100.0, pct)) / 100.0)
+def draw_text_outlined(hdc, x, y, text, color, font):
+    # thin black outline keeps text readable on both light and dark wallpapers
+    gdi32.SelectObject(hdc, font)
+    gdi32.SetTextColor(hdc, 0x000000)
+    for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (1, 1)):
+        gdi32.TextOutW(hdc, x + dx, y + dy, text, len(text))
+    gdi32.SetTextColor(hdc, color)
+    gdi32.TextOutW(hdc, x, y, text, len(text))
+
+
+def bar_color(pct):
     if pct >= 85:
-        color = 0x3366FF
-    elif pct >= 60:
-        color = 0x20B0FF
-    else:
-        color = 0x55C966
+        return 0x4A6BFF  # red
+    if pct >= 60:
+        return 0x40B0FF  # orange
+    return 0x66DD77  # green
+
+
+def draw_bar(hdc, x, y, w, h, pct):
+    fill(hdc, x, y, w, h, 0x4A4A4A)
+    fw = int(w * max(0.0, min(100.0, pct)) / 100.0)
     if fw > 0:
-        fill(hdc, x, y, fw, h, color)
+        fill(hdc, x, y, fw, h, bar_color(pct))
 
 
-_font_title = None
-_font_main = None
-_font_small = None
+_font_label = None
+_font_val = None
+_font_det = None
+_font_cn = None
 _dragging = False
 _drag_pt = (0, 0)
+
+COL_LABEL = 0xE6E6E6
+COL_DIM = 0xC0C0C0
+COL_CPU = 0xFFD47F
+COL_MEM = 0x79D4FF
+COL_GPU = 0x7FE08B
+COL_HOT = 0x4A6BFF
+
+
+def build_items(cpu, mem, m_used, m_total, gpu):
+    """Return (items, bars); items = [(text, font, color, gap_after)], bars = [(item_idx, pct)]."""
+    items = []
+    bars = []
+
+    def add(text, font, color, gap):
+        items.append((text, font, color, gap))
+        return len(items) - 1
+
+    add("CPU", _font_label, COL_LABEL, 6)
+    bars.append((add("%3.0f%%" % cpu, _font_val, COL_CPU, 14), cpu))
+    add("内存", _font_label, COL_LABEL, 6)
+    bars.append((add("%3.0f%%" % mem, _font_val, COL_MEM, 8), mem))
+    add("%4.1f/%4.1fG" % (m_used, m_total), _font_det, COL_DIM, 14)
+
+    add("显卡", _font_label, COL_LABEL, 6)
+    if gpu:
+        bars.append((add("%3.0f%%" % gpu["util"], _font_val, COL_GPU, 8), gpu["util"]))
+        add("%4.1f/%4.1fG" % (gpu["mem_used"], gpu["mem_total"]), _font_det, COL_DIM, 14)
+
+        temp = gpu["temp"]
+        tcol = COL_HOT if (temp is not None and temp >= 85) else 0xFFFFFF
+        add("N/A" if temp is None else "%2.0f°C" % temp, _font_det, tcol, 8)
+
+        if gpu["power"] is not None and gpu["power_limit"] is not None:
+            power = "%3.0f/%3.0fW" % (gpu["power"], gpu["power_limit"])
+        elif gpu["power"] is not None:
+            power = "%3.0fW" % gpu["power"]
+        else:
+            power = "N/A"
+        add(power, _font_det, 0xFFFFFF, 8)
+
+        clock = "N/A" if gpu["clock"] is None else "%4.0fMHz" % gpu["clock"]
+        add(clock, _font_det, 0xFFFFFF, 8)
+
+        add("风扇", _font_cn, COL_LABEL, 4)
+        fan = "N/A" if gpu["fan"] is None else "%2.0f%%" % gpu["fan"]
+        add(fan, _font_det, 0xFFFFFF, 0)
+    else:
+        add("N/A", _font_val, COL_GPU, 0)
+    return items, bars
+
+
+def layout_items(hdc, items):
+    out = []
+    x = PAD_X
+    for text, font, color, gap in items:
+        w = text_w(hdc, text, font)
+        out.append((x, text, font, color, w))
+        x += w + gap
+    return out
 
 
 def render(hwnd, hdc):
@@ -287,48 +373,24 @@ def render(hwnd, hdc):
     gpu = gpu_usage()
 
     gdi32.SetBkMode(hdc, 1)  # TRANSPARENT
-    fill(hdc, 0, 0, W, H, 0x1C1C1C)
-    fill(hdc, 0, 0, W, 30, 0x262626)
-    draw_text(hdc, 12, 6, "硬件实时监控", 0xF2F2F2, _font_title)
-    draw_text(hdc, W - 24, 5, "x", 0x999999, _font_title)
+    fill(hdc, 0, 0, W, H, KEY)
 
-    rows = [
-        ("CPU", cpu, "%3.0f%%" % cpu, ""),
-        ("内存", mem, "%3.0f%%" % mem, "%.1f/%.1f GB" % (m_used, m_total)),
-    ]
-    if gpu:
-        rows.append(("显卡", gpu["util"], "%3.0f%%" % gpu["util"], "%.1f/%.1f GB" % (gpu["mem_used"], gpu["mem_total"])))
-    else:
-        rows.append(("显卡", 0.0, " N/A", "未检测到 NVIDIA GPU"))
+    items, bars = build_items(cpu, mem, m_used, m_total, gpu)
+    laid = layout_items(hdc, items)
 
-    y = 40
-    for label, pct, val, detail in rows:
-        draw_text(hdc, 12, y, label, 0xDADADA, _font_main)
-        draw_text(hdc, 62, y, val, 0xFFFFFF, _font_main)
-        draw_text(hdc, 122, y + 2, detail, 0x9A9A9A, _font_small)
-        draw_bar(hdc, 12, y + 22, W - 24, 6, pct)
-        y += 34
+    y_main = 4
+    y_det = 11
+    for idx, (x, text, font, color, w) in enumerate(laid):
+        yy = y_main if font in (_font_val, _font_label) else y_det
+        draw_text_outlined(hdc, x, yy, text, color, font)
 
-    if gpu:
-        temp = "N/A" if gpu["temp"] is None else "%.0f°C" % gpu["temp"]
-        if gpu["power"] is not None and gpu["power_limit"] is not None:
-            power = "%.0f/%.0fW" % (gpu["power"], gpu["power_limit"])
-        elif gpu["power"] is not None:
-            power = "%.0fW" % gpu["power"]
-        else:
-            power = "N/A"
-        clock = "N/A" if gpu["clock"] is None else "%.0fMHz" % gpu["clock"]
-        fan = "N/A" if gpu["fan"] is None else "%.0f%%" % gpu["fan"]
-        temp_color = 0x3366FF if (gpu["temp"] is not None and gpu["temp"] >= 85) else 0xCCCCCC
-        draw_text(hdc, 12, 144, "温度 %s" % temp, temp_color, _font_small)
-        draw_text(hdc, 120, 144, "功耗 %s" % power, 0xCCCCCC, _font_small)
-        draw_text(hdc, 12, 160, "核心 %s" % clock, 0xCCCCCC, _font_small)
-        draw_text(hdc, 120, 160, "风扇 %s" % fan, 0xCCCCCC, _font_small)
+    bar_y = 42
+    bar_h = 4
+    for idx, pct in bars:
+        x, text, font, color, w = laid[idx]
+        draw_bar(hdc, x, bar_y, w, bar_h, pct)
 
-    footer = gpu["name"] if gpu else "点右上角 x 或右键关闭"
-    if len(footer) > 34:
-        footer = footer[:34]
-    draw_text(hdc, 12, H - 16, footer, 0x777777, _font_small)
+    draw_text_outlined(hdc, W - CLOSE_W + 6, 8, "×", 0xBFBFBF, _font_label)
 
 
 def wnd_proc(hwnd, msg, wparam, lparam):
@@ -345,7 +407,7 @@ def wnd_proc(hwnd, msg, wparam, lparam):
     if msg == WM_LBUTTONDOWN:
         x = ctypes.c_short(lparam & 0xFFFF).value
         y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
-        if x >= W - 30 and y <= 30:
+        if x >= W - CLOSE_W + 2 and y <= 34:
             user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
         else:
             _dragging = True
@@ -373,11 +435,28 @@ def wnd_proc(hwnd, msg, wparam, lparam):
     return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
 
+def measure_width():
+    hdc = user32.GetDC(None)
+    sample_gpu = {
+        "util": 100.0, "mem_used": 6.0, "mem_total": 6.0, "temp": 99.0,
+        "power": 125.0, "power_limit": 125.0, "clock": 2100.0, "fan": 100.0,
+    }
+    items, _ = build_items(100.0, 100.0, 15.8, 15.8, sample_gpu)
+    total = 0
+    for text, font, color, gap in items:
+        total += text_w(hdc, text, font) + gap
+    user32.ReleaseDC(None, hdc)
+    return PAD_X + total + CLOSE_W
+
+
 def main():
-    global _font_title, _font_main, _font_small
-    _font_title = gdi32.CreateFontW(-15, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Microsoft YaHei")
-    _font_main = gdi32.CreateFontW(-13, 0, 0, 0, 600, 0, 0, 0, 0, 0, 0, 0, 0, "Consolas")
-    _font_small = gdi32.CreateFontW(-11, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, "Microsoft YaHei")
+    global W, _font_label, _font_val, _font_det, _font_cn
+    _font_label = gdi32.CreateFontW(-19, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Microsoft YaHei")
+    _font_val = gdi32.CreateFontW(-24, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Consolas")
+    _font_det = gdi32.CreateFontW(-17, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Consolas")
+    _font_cn = gdi32.CreateFontW(-17, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Microsoft YaHei")
+
+    W = measure_width()
 
     wc = WNDCLASSW()
     wc.lpfnWndProc = WNDPROC(wnd_proc)
@@ -399,7 +478,7 @@ def main():
     if not hwnd:
         raise ctypes.WinError()
 
-    user32.SetLayeredWindowAttributes(hwnd, 0, 230, LWA_ALPHA)
+    user32.SetLayeredWindowAttributes(hwnd, KEY, 240, LWA_COLORKEY | LWA_ALPHA)
     user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
     user32.SetTimer(hwnd, 1, 1000, None)
     user32.ShowWindow(hwnd, 5)
