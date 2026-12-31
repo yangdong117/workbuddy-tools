@@ -5,6 +5,8 @@ Layout: a single transparent horizontal strip; the window background uses a
 colour-key so only text / bars are visible on top of the desktop.
 """
 import ctypes
+import json
+import os
 import subprocess
 import sys
 from ctypes import wintypes
@@ -20,12 +22,36 @@ except Exception:
 
 # colour key for transparent background (magenta, never used by text colours)
 KEY = 0xFE00FE
-MARGIN = 10
+RIGHT_MARGIN = 170   # default gap from right screen edge (moved left a bit)
+TOP_MARGIN = 10
 PAD_X = 18
-CLOSE_W = 32
+CLOSE_W = 30
+BTN_W = 54           # width reserved for the lock/unlock button
 H = 58
 
 W = 900  # replaced in main() by a measured width
+WIN_X = 0
+WIN_Y = 0
+LOCKED = False
+
+STATE_PATH = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "hw_monitor_state.json")
+
+
+def load_state():
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return int(d.get("x", 0)), int(d.get("y", TOP_MARGIN)), bool(d.get("locked", False))
+    except Exception:
+        return None
+
+
+def save_state():
+    try:
+        with open(STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump({"x": WIN_X, "y": WIN_Y, "locked": LOCKED}, f)
+    except Exception:
+        pass
 
 WM_PAINT = 0x000F
 WM_CLOSE = 0x0010
@@ -237,6 +263,8 @@ user32.SetWindowPos.argtypes = [
     wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT
 ]
 user32.SetWindowPos.restype = wintypes.BOOL
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
 user32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.COLORREF, wintypes.BYTE, wintypes.DWORD]
 gdi32.CreateSolidBrush.argtypes = [wintypes.COLORREF]
 gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
@@ -392,6 +420,14 @@ def render(hwnd, hdc):
 
     draw_text_outlined(hdc, W - CLOSE_W + 6, 8, "×", 0xBFBFBF, _font_label)
 
+    # lock / unlock toggle (same width for both labels)
+    lock_label = "解锁" if LOCKED else "锁定"
+    lock_color = 0x40B0FF if LOCKED else 0xB4B4B4  # orange when pinned
+    lock_x = W - CLOSE_W - BTN_W + 2
+    draw_text_outlined(hdc, lock_x, 10, lock_label, lock_color, _font_cn)
+    if LOCKED:
+        fill(hdc, lock_x, 40, text_w(hdc, lock_label, _font_cn), 3, 0x40B0FF)
+
 
 def wnd_proc(hwnd, msg, wparam, lparam):
     global _dragging, _drag_pt
@@ -407,8 +443,14 @@ def wnd_proc(hwnd, msg, wparam, lparam):
     if msg == WM_LBUTTONDOWN:
         x = ctypes.c_short(lparam & 0xFFFF).value
         y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
-        if x >= W - CLOSE_W + 2 and y <= 34:
+        if y <= 36 and x >= W - CLOSE_W + 2:
             user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        elif y <= 36 and x >= W - CLOSE_W - BTN_W + 2:
+            globals()["LOCKED"] = not LOCKED
+            save_state()
+            user32.InvalidateRect(hwnd, None, True)
+        elif LOCKED:
+            return 0  # pinned: dragging disabled
         else:
             _dragging = True
             pt = wintypes.POINT(x, y)
@@ -421,12 +463,19 @@ def wnd_proc(hwnd, msg, wparam, lparam):
         user32.SetWindowPos(hwnd, HWND_TOPMOST, _drag_pt[0] + x, _drag_pt[1] + y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW)
         return 0
     if msg == WM_LBUTTONUP:
+        if _dragging:
+            r = wintypes.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(r))
+            globals()["WIN_X"] = r.left
+            globals()["WIN_Y"] = r.top
+            save_state()
         _dragging = False
         return 0
     if msg == WM_RBUTTONDOWN:
         user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
         return 0
     if msg == WM_CLOSE:
+        save_state()
         user32.DestroyWindow(hwnd)
         return 0
     if msg == WM_DESTROY:
@@ -446,11 +495,11 @@ def measure_width():
     for text, font, color, gap in items:
         total += text_w(hdc, text, font) + gap
     user32.ReleaseDC(None, hdc)
-    return PAD_X + total + CLOSE_W
+    return PAD_X + total + 18 + BTN_W + CLOSE_W
 
 
 def main():
-    global W, _font_label, _font_val, _font_det, _font_cn
+    global W, WIN_X, WIN_Y, LOCKED, _font_label, _font_val, _font_det, _font_cn
     _font_label = gdi32.CreateFontW(-19, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Microsoft YaHei")
     _font_val = gdi32.CreateFontW(-24, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Consolas")
     _font_det = gdi32.CreateFontW(-17, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Consolas")
@@ -467,12 +516,23 @@ def main():
         raise ctypes.WinError()
 
     sw = user32.GetSystemMetrics(0)
+    sh = user32.GetSystemMetrics(1)
+    saved = load_state()
+    if saved:
+        WIN_X, WIN_Y, LOCKED = saved
+        WIN_X = max(-W + 120, min(WIN_X, sw - 120))
+        WIN_Y = max(0, min(WIN_Y, sh - H))
+    else:
+        WIN_X = sw - W - RIGHT_MARGIN
+        WIN_Y = TOP_MARGIN
+        save_state()
+
     hwnd = user32.CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
         "HwMonitorOverlayClass",
         "Hardware Monitor",
         WS_POPUP | WS_VISIBLE,
-        sw - W - MARGIN, MARGIN, W, H,
+        WIN_X, WIN_Y, W, H,
         None, None, wc.hInstance, None,
     )
     if not hwnd:
