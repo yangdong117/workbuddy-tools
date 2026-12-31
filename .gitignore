@@ -1,0 +1,6 @@
+# WorkBuddy 项目本地数据（日志、设置，不随仓库发布）
+.workbuddy/
+
+# Python 缓存
+__pycache__/
+*.pyc
