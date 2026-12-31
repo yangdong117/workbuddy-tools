@@ -25,9 +25,11 @@ KEY = 0xFE00FE
 RIGHT_MARGIN = 170   # default gap from right screen edge (moved left a bit)
 TOP_MARGIN = 10
 PAD_X = 18
-CLOSE_W = 30
-BTN_W = 54           # width reserved for the lock/unlock button
+CLOSE_W = 34
+BTN_W = 68           # width reserved for the pin/unpin button
 H = 58
+BTN_TOP = 8
+BTN_H = 32
 
 W = 900  # replaced in main() by a measured width
 WIN_X = 0
@@ -265,6 +267,10 @@ user32.SetWindowPos.argtypes = [
 user32.SetWindowPos.restype = wintypes.BOOL
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetWindowRect.restype = wintypes.BOOL
+user32.SetCapture.argtypes = [wintypes.HWND]
+user32.SetCapture.restype = wintypes.HWND
+user32.ReleaseCapture.argtypes = []
+user32.ReleaseCapture.restype = wintypes.BOOL
 user32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.COLORREF, wintypes.BYTE, wintypes.DWORD]
 gdi32.CreateSolidBrush.argtypes = [wintypes.COLORREF]
 gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
@@ -420,15 +426,18 @@ def render(hwnd, hdc):
         x, text, font, color, w = laid[idx]
         draw_bar(hdc, x, bar_y, w, bar_h, pct)
 
-    draw_text_outlined(hdc, W - CLOSE_W + 6, 8, "×", 0xBFBFBF, _font_label)
+    # close button: solid chip so the whole area is clickable and visible
+    close_x = W - CLOSE_W
+    fill(hdc, close_x, BTN_TOP, CLOSE_W - 2, BTN_H, 0x2B2B2B)
+    draw_text_outlined(hdc, close_x + 9, 12, "×", 0xD4D4D4, _font_label)
 
-    # lock / unlock toggle (same width for both labels)
-    lock_label = "解锁" if LOCKED else "锁定"
-    lock_color = 0x40B0FF if LOCKED else 0xB4B4B4  # orange when pinned
-    lock_x = W - CLOSE_W - BTN_W + 2
-    draw_text_outlined(hdc, lock_x, 10, lock_label, lock_color, _font_cn)
-    if LOCKED:
-        fill(hdc, lock_x, 40, text_w(hdc, lock_label, _font_cn), 3, 0x40B0FF)
+    # pin toggle: solid chip, label states the current status explicitly
+    lock_x = W - CLOSE_W - BTN_W
+    chip_bg = 0x1F4E79 if LOCKED else 0x2B2B2B
+    fill(hdc, lock_x, BTN_TOP, BTN_W - 4, BTN_H, chip_bg)
+    lock_label = "已固定" if LOCKED else "固定"
+    lock_color = 0xFFC266 if LOCKED else 0xD8D8D8
+    draw_text_outlined(hdc, lock_x + 8, 13, lock_label, lock_color, _font_cn)
 
 
 def wnd_proc(hwnd, msg, wparam, lparam):
@@ -445,9 +454,10 @@ def wnd_proc(hwnd, msg, wparam, lparam):
     if msg == WM_LBUTTONDOWN:
         x = ctypes.c_short(lparam & 0xFFFF).value
         y = ctypes.c_short((lparam >> 16) & 0xFFFF).value
-        if y <= 36 and x >= W - CLOSE_W + 2:
+        in_chip_y = BTN_TOP - 4 <= y <= BTN_TOP + BTN_H + 4
+        if in_chip_y and x >= W - CLOSE_W:
             user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
-        elif y <= 36 and x >= W - CLOSE_W - BTN_W + 2:
+        elif in_chip_y and x >= W - CLOSE_W - BTN_W:
             globals()["LOCKED"] = not LOCKED
             save_state()
             user32.InvalidateRect(hwnd, None, True)
@@ -455,6 +465,7 @@ def wnd_proc(hwnd, msg, wparam, lparam):
             return 0  # pinned: dragging disabled
         else:
             _dragging = True
+            user32.SetCapture(hwnd)
             pt = wintypes.POINT(x, y)
             user32.ClientToScreen(hwnd, ctypes.byref(pt))
             _drag_pt = (pt.x - x, pt.y - y)
@@ -466,6 +477,7 @@ def wnd_proc(hwnd, msg, wparam, lparam):
         return 0
     if msg == WM_LBUTTONUP:
         if _dragging:
+            user32.ReleaseCapture()
             r = wintypes.RECT()
             user32.GetWindowRect(hwnd, ctypes.byref(r))
             globals()["WIN_X"] = r.left
@@ -522,7 +534,7 @@ def main():
     saved = load_state()
     if saved:
         WIN_X, WIN_Y, LOCKED = saved
-        WIN_X = max(-W + 120, min(WIN_X, sw - 120))
+        WIN_X = max(0, min(WIN_X, sw - W))
         WIN_Y = max(0, min(WIN_Y, sh - H))
     else:
         WIN_X = sw - W - RIGHT_MARGIN
