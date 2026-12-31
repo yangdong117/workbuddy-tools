@@ -14,7 +14,7 @@ try:
 except Exception:
     pass
 
-W, H = 258, 146
+W, H = 258, 196
 MARGIN = 14
 
 WM_PAINT = 0x000F
@@ -141,11 +141,22 @@ def mem_usage():
     return float(m.dwMemoryLoad), used, total
 
 
+GPU_FIELDS = (
+    "utilization.gpu,memory.used,memory.total,temperature.gpu,"
+    "power.draw,power.limit,clocks.sm,fan.speed,name"
+)
+
+
 def gpu_usage():
+    """Query GPU telemetry once via nvidia-smi (single subprocess call).
+
+    Returns a dict with keys util/mem_used/mem_total/temp/power/power_limit/
+    clock/fan/name, or None when nvidia-smi is unavailable. Missing metrics
+    are None.
+    """
     try:
         raw = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total,name",
-             "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "--query-gpu=" + GPU_FIELDS, "--format=csv,noheader,nounits"],
             creationflags=0x08000000,
             stderr=subprocess.DEVNULL,
             timeout=4,
@@ -153,11 +164,34 @@ def gpu_usage():
         if not raw:
             return None
         parts = [p.strip() for p in raw[0].split(",")]
-        util = float(parts[0].replace("[N/A]", "0"))
-        used = int(parts[1]) / 1024.0
-        total = int(parts[2]) / 1024.0
-        name = parts[3] if len(parts) > 3 else "NVIDIA GPU"
-        return util, used, total, name
+
+        def num(i):
+            if i >= len(parts):
+                return None
+            t = parts[i].replace("[N/A]", "").replace("N/A", "").strip()
+            if not t:
+                return None
+            try:
+                return float(t)
+            except ValueError:
+                return None
+
+        util = num(0)
+        mem_used = num(1)
+        mem_total = num(2)
+        if util is None or mem_used is None or mem_total is None:
+            return None
+        return {
+            "util": max(0.0, min(100.0, util)),
+            "mem_used": mem_used / 1024.0,
+            "mem_total": mem_total / 1024.0,
+            "temp": num(3),
+            "power": num(4),
+            "power_limit": num(5),
+            "clock": num(6),
+            "fan": num(7),
+            "name": parts[8] if len(parts) > 8 else "NVIDIA GPU",
+        }
     except Exception:
         return None
 
@@ -263,7 +297,7 @@ def render(hwnd, hdc):
         ("内存", mem, "%3.0f%%" % mem, "%.1f/%.1f GB" % (m_used, m_total)),
     ]
     if gpu:
-        rows.append(("显卡", gpu[0], "%3.0f%%" % gpu[0], "%.1f/%.1f GB" % (gpu[1], gpu[2])))
+        rows.append(("显卡", gpu["util"], "%3.0f%%" % gpu["util"], "%.1f/%.1f GB" % (gpu["mem_used"], gpu["mem_total"])))
     else:
         rows.append(("显卡", 0.0, " N/A", "未检测到 NVIDIA GPU"))
 
@@ -275,7 +309,23 @@ def render(hwnd, hdc):
         draw_bar(hdc, 12, y + 22, W - 24, 6, pct)
         y += 34
 
-    footer = gpu[3] if gpu else "点右上角 x 或右键关闭"
+    if gpu:
+        temp = "N/A" if gpu["temp"] is None else "%.0f°C" % gpu["temp"]
+        if gpu["power"] is not None and gpu["power_limit"] is not None:
+            power = "%.0f/%.0fW" % (gpu["power"], gpu["power_limit"])
+        elif gpu["power"] is not None:
+            power = "%.0fW" % gpu["power"]
+        else:
+            power = "N/A"
+        clock = "N/A" if gpu["clock"] is None else "%.0fMHz" % gpu["clock"]
+        fan = "N/A" if gpu["fan"] is None else "%.0f%%" % gpu["fan"]
+        temp_color = 0x3366FF if (gpu["temp"] is not None and gpu["temp"] >= 85) else 0xCCCCCC
+        draw_text(hdc, 12, 144, "温度 %s" % temp, temp_color, _font_small)
+        draw_text(hdc, 120, 144, "功耗 %s" % power, 0xCCCCCC, _font_small)
+        draw_text(hdc, 12, 160, "核心 %s" % clock, 0xCCCCCC, _font_small)
+        draw_text(hdc, 120, 160, "风扇 %s" % fan, 0xCCCCCC, _font_small)
+
+    footer = gpu["name"] if gpu else "点右上角 x 或右键关闭"
     if len(footer) > 34:
         footer = footer[:34]
     draw_text(hdc, 12, H - 16, footer, 0x777777, _font_small)
