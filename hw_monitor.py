@@ -514,6 +514,14 @@ def measure_width():
 
 def main():
     global W, WIN_X, WIN_Y, LOCKED, _font_label, _font_val, _font_det, _font_cn
+
+    # single-instance guard: if another panel is already running, exit quietly
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    _mutex = kernel32.CreateMutexW(None, False, "Local\\HwMonitorOverlayMutex")
+    if _mutex and kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        return 0
+
     _font_label = gdi32.CreateFontW(-19, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Microsoft YaHei")
     _font_val = gdi32.CreateFontW(-24, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Consolas")
     _font_det = gdi32.CreateFontW(-17, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Consolas")
