@@ -9,7 +9,20 @@ import json
 import os
 import subprocess
 import sys
+import time
+import traceback
 from ctypes import wintypes
+
+LOG_PATH = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "hw_monitor.log")
+
+
+def log_line(msg):
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
 
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
@@ -441,12 +454,23 @@ def render(hwnd, hdc):
 
 
 def wnd_proc(hwnd, msg, wparam, lparam):
+    # never let a Python exception escape into the Win32 callback thread
+    try:
+        return _wnd_proc_raw(hwnd, msg, wparam, lparam)
+    except Exception:
+        log_line("wnd_proc exception:\n" + traceback.format_exc())
+        return 0
+
+
+def _wnd_proc_raw(hwnd, msg, wparam, lparam):
     global _dragging, _drag_pt
     if msg == WM_PAINT:
         ps = PAINTSTRUCT()
         hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
-        render(hwnd, hdc)
-        user32.EndPaint(hwnd, ctypes.byref(ps))
+        try:
+            render(hwnd, hdc)
+        finally:
+            user32.EndPaint(hwnd, ctypes.byref(ps))
         return 0
     if msg == WM_TIMER:
         user32.InvalidateRect(hwnd, None, True)
@@ -521,6 +545,7 @@ def main():
     _mutex = kernel32.CreateMutexW(None, False, "Local\\HwMonitorOverlayMutex")
     if _mutex and kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         return 0
+    log_line("start pid=%d" % os.getpid())
 
     _font_label = gdi32.CreateFontW(-19, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Microsoft YaHei")
     _font_val = gdi32.CreateFontW(-24, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Consolas")
@@ -570,8 +595,20 @@ def main():
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
         user32.TranslateMessage(ctypes.byref(msg))
         user32.DispatchMessageW(ctypes.byref(msg))
+    log_line("exit clean pid=%d" % os.getpid())
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import faulthandler
+    try:
+        _logf = open(LOG_PATH, "a", encoding="utf-8")
+        faulthandler.enable(file=_logf)
+    except Exception:
+        pass
+    try:
+        _rc = main()
+    except Exception:
+        log_line("fatal exit:\n" + traceback.format_exc())
+        _rc = 1
+    sys.exit(_rc)
